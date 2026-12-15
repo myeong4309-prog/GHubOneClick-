@@ -642,6 +642,8 @@ internal static class Program
             Stopwatch stable = new Stopwatch();
             string stableIdentity = null;
             Stopwatch inaccessibleLogThrottle = Stopwatch.StartNew();
+            Stopwatch statusLogThrottle = Stopwatch.StartNew();
+            string lastState = "아직 프로세스 상태를 수집하지 못했습니다.";
 
             while (total.Elapsed < TimeSpan.FromSeconds(timeoutSeconds))
             {
@@ -649,13 +651,18 @@ internal static class Program
                 bool ready = false;
                 try
                 {
-                    // Readiness polling is observational only: a transient access denial while
-                    // Windows/MapleStory/anti-cheat is starting must not immediately abort the
-                    // entire sequence. Shutdown paths remain strict and still require verified paths.
+                    int mainCount = CountTargets(scan.Matches, "lghub");
+                    int agentCount = CountTargets(scan.Matches, "lghub_agent");
+                    int updaterCount = CountTargets(scan.Matches, "lghub_updater");
+                    lastState = "G HUB=" + mainCount + ", Agent=" + agentCount +
+                        ", Updater=" + updaterCount + ", 경로 확인 대기=" + scan.Inaccessible.Count;
+
+                    // Readiness polling is observational only. Unknown paths are never terminated
+                    // or accepted as ready; transient metadata failures reset the stability timer.
                     if (scan.Inaccessible.Count > 0 && inaccessibleLogThrottle.Elapsed >= TimeSpan.FromSeconds(10))
                     {
-                        Log(stageName + " - 일시적으로 조회할 수 없는 프로세스 " + scan.Inaccessible.Count +
-                            "개 감지. 종료 작업은 하지 않고 다음 확인 주기에 재검사합니다.", "WARN");
+                        Log(stageName + " - 경로를 아직 확인할 수 없는 대상 " + scan.Inaccessible.Count +
+                            "개. 종료하지 않고 다음 확인 주기에 재검사합니다.", "WARN");
                         inaccessibleLogThrottle.Restart();
                     }
 
@@ -665,15 +672,20 @@ internal static class Program
                         stable.Reset();
                     }
 
-                    TargetProcess main = scan.Inaccessible.Count == 0 ? FindFirst(scan.Matches, "lghub") : null;
-                    TargetProcess agent = scan.Inaccessible.Count == 0 ? FindFirst(scan.Matches, "lghub_agent") : null;
-                    TargetProcess updater = scan.Inaccessible.Count == 0 ? FindFirst(scan.Matches, "lghub_updater") : null;
+                    bool componentsPresent = scan.Inaccessible.Count == 0 &&
+                        mainCount > 0 && agentCount > 0 && (!requireUpdater || updaterCount > 0);
 
-                    if (main != null && agent != null && (!requireUpdater || updater != null))
+                    if (componentsPresent)
                     {
                         string identity;
-                        try { identity = ProcessIdentity(main.Process) + ":" + ProcessIdentity(agent.Process) +
-                            (requireUpdater ? ":" + ProcessIdentity(updater.Process) : String.Empty); }
+                        try
+                        {
+                            // Include every matching instance, not just the first one. A restart,
+                            // replacement, or extra component instance resets the stability window.
+                            identity = ComponentIdentity(scan.Matches, "lghub") + "|" +
+                                ComponentIdentity(scan.Matches, "lghub_agent") +
+                                (requireUpdater ? "|" + ComponentIdentity(scan.Matches, "lghub_updater") : String.Empty);
+                        }
                         catch (Exception identityError)
                         {
                             Log(stageName + " - 프로세스 시작 정보가 아직 준비되지 않아 재확인합니다: " + identityError.Message, "WARN");
@@ -681,26 +693,22 @@ internal static class Program
                             stable.Reset();
                             identity = null;
                         }
-                        if (identity == null)
-                        {
-                            // Continue polling; process metadata can become readable shortly after launch.
-                        }
-                        else
-                        {
 
-                        if (!String.Equals(identity, stableIdentity, StringComparison.Ordinal))
+                        if (identity != null)
                         {
-                            stableIdentity = identity;
-                            stable.Reset();
-                            stable.Start();
-                            Log(stageName + " - G HUB/Agent" + (requireUpdater ? "/Updater" : String.Empty) + " 확인됨. 안정성 측정 시작 (PID " + identity + ")");
-                        }
+                            if (!String.Equals(identity, stableIdentity, StringComparison.Ordinal))
+                            {
+                                stableIdentity = identity;
+                                stable.Reset();
+                                stable.Start();
+                                Log(stageName + " - G HUB/Agent" + (requireUpdater ? "/Updater" : String.Empty) +
+                                    " 전체 인스턴스 확인. 안정성 측정 시작 (" + lastState + "; " + identity + ")");
+                            }
 
                             if (stable.Elapsed >= TimeSpan.FromSeconds(stableSeconds))
                             {
-                                Log(stageName + " 준비 확인: G HUB=실행, Agent=실행, Updater=" +
-                                    (updater != null ? "실행" : "미실행") +
-                                    (requireUpdater ? " (세 구성 요소 모두 필수 조건 충족)" : " (Updater 선택 조건)") +
+                                Log(stageName + " 준비 확인: " + lastState +
+                                    (requireUpdater ? " (세 구성 요소 필수 조건 충족)" : " (Updater 선택 조건)") +
                                     ". 단, Lua 매크로 로드/작동 자체는 별도 검증이 필요합니다.");
                                 ready = true;
                             }
@@ -710,6 +718,13 @@ internal static class Program
                     {
                         stableIdentity = null;
                         stable.Reset();
+                    }
+
+                    if (!ready && statusLogThrottle.Elapsed >= TimeSpan.FromSeconds(10))
+                    {
+                        Log(stageName + " 진행 상태: " + lastState +
+                            ", 안정성 측정=" + (stable.IsRunning ? stable.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "초" : "대기"));
+                        statusLogThrottle.Restart();
                     }
                 }
                 finally
@@ -721,10 +736,10 @@ internal static class Program
                 Thread.Sleep(500);
             }
 
+            Log(stageName + " 시간 초과 직전 최종 상태: " + lastState, "ERROR");
             throw new TimeoutException(stageName + ": 제한 시간 " + timeoutSeconds +
                 "초 안에 G HUB 본체, Agent" + (requireUpdater ? ", Updater" : String.Empty) +
-                "가 모두 " + stableSeconds +
-                "초 이상 안정적으로 유지되는 상태를 확인하지 못했습니다. 마지막으로 확인된 상태는 로그를 확인해 주세요.");
+                "가 모두 " + stableSeconds + "초 이상 안정적으로 유지되지 않았습니다. 마지막 상태: " + lastState);
         }
         finally
         {
@@ -738,7 +753,7 @@ internal static class Program
     private static void ConfirmMacroFunctionality()
     {
         string prompt =
-            "G HUB 3단계 실행과 본체/Agent 안정성 확인이 완료되었습니다.\r\n\r\n" +
+            "G HUB 3단계 실행과 본체/Agent/Updater 안정성 확인이 완료되었습니다.\r\n\r\n" +
             "이제 실제 매크로 작동을 확인해 주세요.\r\n" +
             "1. G HUB에서 사용할 프로필이 선택되어 있는지 확인합니다.\r\n" +
             "2. 평소 사용하는 매크로 버튼을 한 번 눌러 예상 동작을 확인합니다.\r\n\r\n" +
@@ -815,12 +830,16 @@ internal static class Program
         catch (Exception ex) { throw new InvalidOperationException("프로세스 시작 시각 확인 실패", ex); }
     }
 
-    private static TargetProcess FindFirst(List<TargetProcess> processes, string name)
+    private static string ComponentIdentity(List<TargetProcess> processes, string name)
     {
+        List<string> identities = new List<string>();
         foreach (TargetProcess target in processes)
+        {
             if (String.Equals(target.Name, name, StringComparison.OrdinalIgnoreCase))
-                return target;
-        return null;
+                identities.Add(ProcessIdentity(target.Process));
+        }
+        identities.Sort(StringComparer.Ordinal);
+        return String.Join(",", identities.ToArray());
     }
 
     private static void DisposeProcesses(List<TargetProcess> processes)

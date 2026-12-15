@@ -48,6 +48,23 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn('FindFirst(scan.Matches, "lghub_agent")', body)
         self.assertIn("stable.Elapsed >= TimeSpan.FromSeconds(stableSeconds)", body)
 
+    def test_second_and_third_stages_require_all_three_components(self):
+        self.assertIn('"2차 구성 요소 확인", true)', self.code)
+        self.assertIn('"3차 최종 실행", true)', self.code)
+        start = self.code.index("private static void StartAndVerify")
+        end = self.code.index("private static void ConfirmMacroFunctionality", start)
+        body = self.code[start:end]
+        self.assertIn('FindFirst(scan.Matches, "lghub_updater")', body)
+        self.assertIn('(!requireUpdater || updater != null)', body)
+        self.assertIn('ProcessIdentity(updater.Process)', body)
+
+    def test_third_stage_does_not_shutdown_ghub_after_success(self):
+        start = self.code.index('StartAndVerify(installDirectory, FinalLaunchReadyTimeoutSeconds')
+        end = self.code.index('ConfirmMacroFunctionality();', start)
+        success_path = self.code[start:end]
+        self.assertNotIn('StopGHubProcesses(', success_path)
+        self.assertIn('3차 이후 종료 작업은 수행하지 않으며 G HUB를 실행 상태로 유지합니다.', success_path)
+
     def test_boot_race_mitigation_is_configured(self):
         self.assertIn("StartupSettleSeconds = 15", self.code)
         self.assertIn("ComponentReadyTimeoutSeconds = 180", self.code)

@@ -34,9 +34,9 @@ try {
         Remove-Item -LiteralPath $temporaryOutput -Force
     }
 
-    Write-Host "[BUILD] Source: $($source.FullName)"
+    Write-Host "[BUILD] Source: $source"
     Write-Host "[BUILD] Output: $output"
-    & $compiler /nologo /target:winexe /platform:anycpu /optimize+ "/out:$temporaryOutput" "/win32manifest:$manifest" /reference:System.dll /reference:System.Core.dll /reference:System.Windows.Forms.dll $source.FullName
+    & $compiler /nologo /target:winexe /platform:anycpu /optimize+ "/out:$temporaryOutput" "/win32manifest:$manifest" /reference:System.dll /reference:System.Core.dll /reference:System.Windows.Forms.dll $source
     if ($LASTEXITCODE -ne 0) {
         if (Test-Path -LiteralPath $temporaryOutput) {
             Remove-Item -LiteralPath $temporaryOutput -Force

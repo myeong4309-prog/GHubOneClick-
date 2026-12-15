@@ -8,6 +8,7 @@ if not "%BUILD_EXIT%"=="0" (
   if not defined CI pause
   exit /b %BUILD_EXIT%
 )
-echo [BUILD OK] GHubOneClick.exe
+echo [BUILD OK] EXE and single-folder ZIP package created.
+echo [OUTPUT] dist\G HUB 원클릭 실행기.zip
 if not defined CI pause
 exit /b 0

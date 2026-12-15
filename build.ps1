@@ -4,21 +4,18 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 try {
-    Write-Host '[CHECK] Resolving project files with PowerShell (Unicode-safe)...'
-    $source = Get-ChildItem -LiteralPath $root -Filter 'GHubOneClick.cs' -File -Recurse |
-        Select-Object -First 1
-    if (-not $source) { throw 'GHubOneClick.cs was not found under the project folder.' }
-
-    $manifest = Join-Path $source.DirectoryName 'app.manifest'
+    Write-Host '[CHECK] Resolving canonical project files (Unicode-safe)...'
+    # Never use recursive discovery: the repository may contain archived/legacy project copies.
+    $source = Join-Path $root '내부파일\GHubOneClick.cs'
+    $manifest = Join-Path $root '내부파일\app.manifest'
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw "Canonical source file is missing: $source"
+    }
     if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
         throw "Manifest file is missing: $manifest"
     }
 
-    $marker = Get-ChildItem -LiteralPath $root -Filter '.ghub-output-folder' -File -Recurse |
-        Select-Object -First 1
-    if (-not $marker) { throw 'Output-folder marker was not found.' }
-
-    $outputDirectory = $marker.Directory.FullName
+    $outputDirectory = Join-Path $root '원클릭'
     if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) {
         New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
     }
@@ -54,6 +51,17 @@ try {
     $built = Get-Item -LiteralPath $output
     if ($built.Length -lt 10000) { throw "Built EXE is unexpectedly small: $($built.Length) bytes." }
     Write-Host "[BUILD OK] $($built.FullName) ($($built.Length) bytes)"
+
+    $packageScript = Join-Path $root 'package.ps1'
+    if (-not (Test-Path -LiteralPath $packageScript -PathType Leaf)) {
+        throw "Release packaging script is missing: $packageScript"
+    }
+    Write-Host '[PACKAGE] Creating the user-facing single-folder ZIP...'
+    & $packageScript
+    if ($LASTEXITCODE -ne 0) {
+        throw "Release packaging failed with exit code $LASTEXITCODE."
+    }
+    Write-Host "[PACKAGE OK] $(Join-Path $root 'dist\G HUB 원클릭 실행기.zip')"
     exit 0
 }
 catch {

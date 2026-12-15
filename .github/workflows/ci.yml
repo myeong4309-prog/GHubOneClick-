@@ -2,9 +2,7 @@ name: G HUB OneClick - Windows CI
 
 on:
   push:
-    paths:
-      - 'GHubOneClick_완성본_소스패키지.zip'
-      - '.github/workflows/ci.yml'
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -17,27 +15,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify source archive
-        shell: pwsh
-        run: |
-          $archive = Join-Path $PWD 'GHubOneClick_완성본_소스패키지.zip'
-          if (!(Test-Path $archive)) {
-            throw 'Source ZIP is missing. Upload GHubOneClick_완성본_소스패키지.zip to the repository root.'
-          }
-          if ((Get-Item $archive).Length -lt 1000) {
-            throw 'Source ZIP is unexpectedly small.'
-          }
-
-      - name: Extract source
-        shell: pwsh
-        run: |
-          Expand-Archive -LiteralPath 'GHubOneClick_완성본_소스패키지.zip' -DestinationPath '_source' -Force
-          $project = Join-Path $PWD '_source/G HUB 원클릭 실행기'
-          if (!(Test-Path (Join-Path $project '내부파일/GHubOneClick.cs'))) {
-            throw "Expected project source was not found in the archive."
-          }
-          "PROJECT_DIR=$project" | Out-File -FilePath $env:GITHUB_ENV -Append
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -46,24 +23,23 @@ jobs:
       - name: Run source contract tests
         shell: pwsh
         run: python -m unittest discover -s tests -v
-        working-directory: _source/G HUB 원클릭 실행기
 
       - name: Build Windows executable
         shell: cmd
         run: call "G HUB 실행기 빌드.bat"
-        working-directory: _source/G HUB 원클릭 실행기
 
       - name: Verify executable
         shell: pwsh
         run: |
-          $exe = Join-Path $env:PROJECT_DIR '원클릭/GHubOneClick.exe'
+          $exe = Join-Path $PWD '원클릭/GHubOneClick.exe'
           if (!(Test-Path $exe)) { throw "Build output missing: $exe" }
+          if ((Get-Item $exe).Length -lt 10000) { throw "Build output is unexpectedly small." }
           Get-Item $exe | Format-List FullName,Length,LastWriteTime
 
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
           name: GHubOneClick-windows
-          path: _source/G HUB 원클릭 실행기/원클릭/GHubOneClick.exe
+          path: 원클릭/GHubOneClick.exe
           if-no-files-found: error
           retention-days: 14

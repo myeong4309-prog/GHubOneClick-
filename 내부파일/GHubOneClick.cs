@@ -26,7 +26,7 @@ internal static class Program
 
     private static string LogDirectory
     {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GHUB-Manager", "Logs"); }
+        get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "내부파일", "로그"); }
     }
 
     private static string LogFile
@@ -124,14 +124,20 @@ internal static class Program
         }
         finally
         {
+            Log("원클릭 실행기 종료 단계 진입: 추가 백그라운드 작업 없이 메인 프로세스를 종료합니다. G HUB 최종 세션은 유지합니다.");
             if (mutex != null)
             {
                 if (ownsMutex)
                 {
-                    try { mutex.ReleaseMutex(); }
+                    try { mutex.ReleaseMutex(); Log("단독 실행 Mutex 해제 완료"); }
                     catch (Exception ex) { Log("Mutex 해제 경고: " + ex.Message, "WARN"); }
                 }
                 mutex.Dispose();
+                Log("Mutex 핸들 Dispose 완료. 원클릭 실행기 종료.");
+            }
+            else
+            {
+                Log("소유한 Mutex가 없어 별도 잠금 해제 없이 종료합니다.");
             }
         }
     }

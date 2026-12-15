@@ -1,0 +1,831 @@
+﻿using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Security.Principal;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+internal static class Program
+{
+    private const string AppTitle = "G HUB 원클릭 실행기";
+    private const string MutexName = @"Local\GHUB_CSharp_OneClick_Launcher_v2";
+    private static readonly string[] TargetNames = { "lghub", "lghub_agent", "lghub_updater" };
+    private const int FirstLaunchWarmupSeconds = 25;
+    private const int ComponentReadyTimeoutSeconds = 180;
+    private const int FinalLaunchReadyTimeoutSeconds = 240;
+    private const int StartupSettleSeconds = 15;
+    private const int StableReadySeconds = 8;
+    private const int ShutdownTimeoutSeconds = 20;
+    private static readonly object LogLock = new object();
+
+    private static string LogDirectory
+    {
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GHUB-Manager", "Logs"); }
+    }
+
+    private static string LogFile
+    {
+        get { return Path.Combine(LogDirectory, "ghub-" + DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".log"); }
+    }
+
+    [STAThread]
+    private static int Main()
+    {
+        Mutex mutex = null;
+        bool ownsMutex = false;
+
+        try
+        {
+            TryInitializeLogging();
+            mutex = new Mutex(false, MutexName);
+            try
+            {
+                ownsMutex = mutex.WaitOne(0, false);
+            }
+            catch (AbandonedMutexException)
+            {
+                // The previous launcher crashed. The mutex is now owned by this process.
+                ownsMutex = true;
+                Log("이전 실행기가 비정상 종료되어 단독 실행 잠금을 회수했습니다.", "WARN");
+            }
+
+            if (!ownsMutex)
+            {
+                Log("이미 실행 중인 런처가 있어 중복 실행을 종료합니다.", "WARN");
+                return 2;
+            }
+
+            if (!IsAdministrator())
+            {
+                ShowError("관리자 권한으로 실행되지 않았습니다.\r\nEXE의 app.manifest가 포함되어 있는지 확인해 주세요.");
+                return 1;
+            }
+
+            string installDirectory = FindInstallDirectory();
+            string mainExe = Path.Combine(installDirectory, "lghub.exe");
+            Log("G HUB 설치 경로 확인: " + installDirectory);
+            Log("실행 파일 버전: " + SafeFileVersion(mainExe));
+
+            try
+            {
+                Log("3단계 초기화 절차 시작: 1차 로딩 → 종료 → 2차 구성 요소 확인 → 종료 → 3차 최종 실행");
+                Log("Windows 시작 직후 다른 프로그램과의 초기 자원 경합을 줄이기 위해 " + StartupSettleSeconds + "초간 시작 안정화 대기");
+                Thread.Sleep(TimeSpan.FromSeconds(StartupSettleSeconds));
+
+                // Begin from a known state. Only verified processes under the detected LGHUB
+                // installation directory are eligible for shutdown.
+                StopGHubProcesses(installDirectory, ShutdownTimeoutSeconds);
+
+                LaunchAndWaitForWarmup(installDirectory, 1, FirstLaunchWarmupSeconds);
+                StopGHubProcesses(installDirectory, ShutdownTimeoutSeconds);
+
+                StartAndVerify(installDirectory, ComponentReadyTimeoutSeconds, StableReadySeconds, "2차 구성 요소 확인");
+                Log("2차 구성 요소 확인 완료. 다음 단계 전 G HUB 전체 종료를 시작합니다.");
+                StopGHubProcesses(installDirectory, ShutdownTimeoutSeconds);
+
+                StartAndVerify(installDirectory, FinalLaunchReadyTimeoutSeconds, StableReadySeconds, "3차 최종 실행");
+                Log("성공: 3차 최종 실행에서 G HUB 본체와 Agent가 안정적으로 확인되었습니다. 최종 G HUB는 종료하지 않고 유지합니다.");
+                RecordFinalProcessSnapshot(installDirectory);
+                ConfirmMacroFunctionality();
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Log("3단계 초기화 절차 실패: " + ex, "FATAL");
+                try
+                {
+                    Log("실패 복구: 설치 경로가 확인되는 G HUB 관련 프로세스만 정리합니다.", "WARN");
+                    StopGHubProcesses(installDirectory, ShutdownTimeoutSeconds);
+                    Log("실패 복구 종료 확인 완료");
+                }
+                catch (Exception cleanupError)
+                {
+                    Log("실패 복구 중 일부 프로세스를 정리하지 못했습니다: " + cleanupError, "ERROR");
+                }
+
+                string failure = "G HUB 3단계 실행을 완료하지 못했습니다.\r\n\r\n" + ex.Message +
+                                 "\r\n\r\n로그 위치:\r\n" + LogFile;
+                ShowError(failure);
+                return 1;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("처리되지 않은 오류: " + ex, "FATAL");
+            ShowError("G HUB 실행기 오류:\r\n" + ex.Message + "\r\n\r\n로그 위치:\r\n" + LogFile);
+            return 1;
+        }
+        finally
+        {
+            if (mutex != null)
+            {
+                if (ownsMutex)
+                {
+                    try { mutex.ReleaseMutex(); }
+                    catch (Exception ex) { Log("Mutex 해제 경고: " + ex.Message, "WARN"); }
+                }
+                mutex.Dispose();
+            }
+        }
+    }
+
+    private static void TryInitializeLogging()
+    {
+        try
+        {
+            Directory.CreateDirectory(LogDirectory);
+            PruneOldLogs();
+            Log("========== 런처 시작 ==========");
+        }
+        catch
+        {
+            // Logging must not prevent a launch attempt. A later error dialog still reports failures.
+        }
+    }
+
+    private static bool IsAdministrator()
+    {
+        using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+        {
+            WindowsPrincipal principal = new WindowsPrincipal(identity);
+            return principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+    }
+
+    private static void ShowError(string message)
+    {
+        try { MessageBox.Show(message, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch { }
+    }
+
+    private static void Log(string message, string level)
+    {
+        string safeMessage = (message ?? String.Empty).Replace("\r", " ").Replace("\n", " ");
+        string line = "[" + DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fffZ", CultureInfo.InvariantCulture) +
+                      "] [" + level + "] " + safeMessage + Environment.NewLine;
+        try
+        {
+            lock (LogLock)
+            {
+                Directory.CreateDirectory(LogDirectory);
+                FileInfo current = new FileInfo(LogFile);
+                if (current.Exists && current.Length > 5L * 1024L * 1024L)
+                {
+                    string rotated = LogFile + ".old";
+                    try { if (File.Exists(rotated)) File.Delete(rotated); current.MoveTo(rotated); }
+                    catch { /* Logging remains best-effort. */ }
+                }
+                using (FileStream stream = new FileStream(LogFile, FileMode.Append, FileAccess.Write, FileShare.Read))
+                using (StreamWriter writer = new StreamWriter(stream)) writer.Write(line);
+            }
+        }
+        catch
+        {
+            // Do not crash the launcher because the log destination is unavailable.
+        }
+    }
+
+    private static void Log(string message)
+    {
+        Log(message, "INFO");
+    }
+
+    private static void PruneOldLogs()
+    {
+        try
+        {
+            DirectoryInfo directory = new DirectoryInfo(LogDirectory);
+            if (!directory.Exists) return;
+
+            FileInfo[] files = directory.GetFiles("ghub-*.log");
+            Array.Sort(files, delegate(FileInfo a, FileInfo b)
+            {
+                return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc);
+            });
+
+            for (int i = 14; i < files.Length; i++)
+            {
+                try { files[i].Delete(); }
+                catch (Exception ex) { Log("오래된 로그 정리 실패: " + ex.Message, "WARN"); }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("로그 정리 실패: " + ex.Message, "WARN");
+        }
+    }
+
+    private static string FindInstallDirectory()
+    {
+        List<string> candidates = new List<string>();
+        AddCandidate(candidates, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "LGHUB");
+        AddCandidate(candidates, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "LGHUB");
+        // Avoid launching an executable from a user-writable profile with an elevated token.
+        AddRegistryInstallLocations(candidates, RegistryHive.LocalMachine, RegistryView.Registry64);
+        AddRegistryInstallLocations(candidates, RegistryHive.LocalMachine, RegistryView.Registry32);
+
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string candidate in candidates)
+        {
+            string fullPath;
+            try { fullPath = NormalizePath(candidate); }
+            catch (Exception ex)
+            {
+                Log("설치 후보 경로 무시: " + candidate + " (" + ex.Message + ")", "WARN");
+                continue;
+            }
+
+            if (!seen.Add(fullPath)) continue;
+
+            string exe = Path.Combine(fullPath, "lghub.exe");
+            if (File.Exists(exe) && !Directory.Exists(exe))
+                return fullPath;
+        }
+
+        throw new FileNotFoundException("G HUB 설치 폴더에서 lghub.exe를 찾지 못했습니다. 기본 설치 경로와 설치 상태를 확인해 주세요.");
+    }
+
+    private static void AddCandidate(List<string> candidates, string root, string child)
+    {
+        if (!String.IsNullOrWhiteSpace(root))
+            candidates.Add(Path.Combine(root, child));
+    }
+
+    private static string NormalizePath(string path)
+    {
+        if (String.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("빈 경로입니다.");
+        string expanded = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+        string full = Path.GetFullPath(expanded);
+        string root = Path.GetPathRoot(full);
+        return String.Equals(full, root, StringComparison.OrdinalIgnoreCase)
+            ? full : full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private static bool IsUnderProgramFiles(string path)
+    {
+        string[] roots = { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) };
+        foreach (string root in roots)
+        {
+            if (String.IsNullOrWhiteSpace(root)) continue;
+            string normalized = NormalizePath(root) + Path.DirectorySeparatorChar;
+            if (path.StartsWith(normalized, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    private static void AddRegistryInstallLocations(List<string> candidates, RegistryHive hive, RegistryView view)
+    {
+        try
+        {
+            using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, view))
+            using (RegistryKey uninstall = baseKey.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"))
+            {
+                if (uninstall == null) return;
+
+                foreach (string subName in uninstall.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using (RegistryKey app = uninstall.OpenSubKey(subName))
+                        {
+                            if (app == null) continue;
+                            string displayName = Convert.ToString(app.GetValue("DisplayName"));
+                            string location = Convert.ToString(app.GetValue("InstallLocation"));
+
+                            if (!String.IsNullOrWhiteSpace(displayName) &&
+                                displayName.IndexOf("Logitech G HUB", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                !String.IsNullOrWhiteSpace(location))
+                            {
+                                string normalized = NormalizePath(location);
+                                if (IsUnderProgramFiles(normalized)) candidates.Add(normalized);
+                                else Log("Program Files 외부 레지스트리 경로를 거부했습니다: " + normalized, "WARN");
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("레지스트리 설치 정보 읽기 실패: " + ex.Message, "WARN");
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("레지스트리 탐색 실패(" + hive + "/" + view + "): " + ex.Message, "WARN");
+        }
+    }
+
+    private static string SafeFileVersion(string path)
+    {
+        try { return FileVersionInfo.GetVersionInfo(path).FileVersion ?? "버전 정보 없음"; }
+        catch (Exception ex) { Log("버전 정보 조회 실패: " + ex.Message, "WARN"); return "조회 실패"; }
+    }
+
+    private sealed class TargetProcess
+    {
+        public Process Process;
+        public string Name;
+        public string Path;
+        public int Id;
+    }
+
+    private sealed class ProcessScan
+    {
+        public readonly List<TargetProcess> Matches = new List<TargetProcess>();
+        public readonly List<string> Inaccessible = new List<string>();
+    }
+
+    private static ProcessScan ScanTargetProcesses(string installDirectory)
+    {
+        return ScanTargetProcesses(installDirectory, -1, 0L);
+    }
+
+    // trustedMainPid/startTicks identify the exact lghub.exe instance started by this launcher.
+    // For that one process only, use the executable path we launched instead of immediately
+    // querying MainModule.FileName, which can transiently fail with Win32 ERROR_PARTIAL_COPY (299).
+    private static ProcessScan ScanTargetProcesses(string installDirectory, int trustedMainPid, long trustedMainStartTicks)
+    {
+        ProcessScan scan = new ProcessScan();
+        string normalizedInstall = NormalizePath(installDirectory);
+        string prefix = normalizedInstall + Path.DirectorySeparatorChar;
+        foreach (string name in TargetNames)
+        {
+            Process[] processes;
+            try { processes = Process.GetProcessesByName(name); }
+            catch (Exception ex) { scan.Inaccessible.Add(name + " 목록 조회 실패: " + ex.Message); continue; }
+            foreach (Process process in processes)
+            {
+                bool retained = false;
+                try
+                {
+                    int processId = process.Id;
+                    if (String.Equals(name, "lghub", StringComparison.OrdinalIgnoreCase) &&
+                        processId == trustedMainPid && trustedMainStartTicks > 0L)
+                    {
+                        long actualStartTicks = process.StartTime.ToUniversalTime().Ticks;
+                        if (actualStartTicks == trustedMainStartTicks)
+                        {
+                            scan.Matches.Add(new TargetProcess
+                            {
+                                Process = process,
+                                Name = name,
+                                Path = Path.Combine(normalizedInstall, "lghub.exe"),
+                                Id = processId
+                            });
+                            retained = true;
+                            continue;
+                        }
+                    }
+
+                    string imagePath;
+                    try { imagePath = ReadProcessImagePath(process); }
+                    catch (InvalidOperationException) { continue; }
+                    catch (Exception ex) { scan.Inaccessible.Add(name + " PID " + SafePid(process) + " 경로 확인 실패: " + ex.Message); continue; }
+                    if (String.IsNullOrWhiteSpace(imagePath))
+                    {
+                        scan.Inaccessible.Add(name + " PID " + SafePid(process) + " 경로가 비어 있습니다.");
+                        continue;
+                    }
+                    string fullPath = NormalizePath(imagePath);
+                    if (String.Equals(fullPath, normalizedInstall, StringComparison.OrdinalIgnoreCase) ||
+                        fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        scan.Matches.Add(new TargetProcess { Process = process, Name = name, Path = fullPath, Id = processId });
+                        retained = true;
+                    }
+                }
+                catch (InvalidOperationException) { }
+                catch (Exception ex) { scan.Inaccessible.Add(name + " PID " + SafePid(process) + " 검사 실패: " + ex.Message); }
+                finally { if (!retained) process.Dispose(); }
+            }
+        }
+        return scan;
+    }
+
+    private static string ReadProcessImagePath(Process process)
+    {
+        Win32Exception partialCopy = null;
+        for (int attempt = 1; attempt <= 5; attempt++)
+        {
+            try { return process.MainModule.FileName; }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode != 299) throw;
+                partialCopy = ex;
+                if (attempt < 5) Thread.Sleep(150);
+            }
+        }
+
+        throw new IOException(
+            "프로세스 모듈 경로 조회가 준비되지 않았습니다(Win32 오류 299, 5회 재시도).", partialCopy);
+    }
+
+    private static int SafePid(Process process)
+    {
+        try { return process.Id; }
+        catch { return -1; }
+    }
+
+    private static void DisposeScan(ProcessScan scan)
+    {
+        if (scan == null) return;
+        DisposeProcesses(scan.Matches);
+    }
+
+    private static void EnsureNoInaccessibleTargets(ProcessScan scan)
+    {
+        if (scan.Inaccessible.Count == 0) return;
+
+        string details = String.Join(Environment.NewLine, scan.Inaccessible.ToArray());
+        Log("일부 대상 프로세스의 경로를 확인할 수 없습니다. 안전을 위해 종료/준비 완료 판정을 중단합니다.\r\n" + details, "ERROR");
+        throw new InvalidOperationException("G HUB 관련 프로세스의 실행 경로를 확인할 수 없습니다. 관리자 권한 또는 보안 프로그램의 접근 제한을 확인해 주세요.");
+    }
+
+    private static void StopGHubProcesses(string installDirectory, int timeoutSeconds)
+    {
+        Log("기존 G HUB 프로세스 정리 시작(재실행/재생성 감시 포함)");
+        Stopwatch total = Stopwatch.StartNew();
+        Stopwatch gracefulWait = new Stopwatch();
+        Stopwatch inaccessibleLogThrottle = Stopwatch.StartNew();
+        bool gracefulCloseRequested = false;
+        const int GracefulCloseSeconds = 3;
+
+        while (total.Elapsed < TimeSpan.FromSeconds(timeoutSeconds))
+        {
+            ProcessScan scan = ScanTargetProcesses(installDirectory);
+            try
+            {
+                if (scan.Matches.Count == 0 && scan.Inaccessible.Count == 0)
+                {
+                    Log("기존 G HUB 프로세스 종료 확인 완료");
+                    return;
+                }
+
+                // Ask the visible main application to close once. Never terminate a process
+                // until its image path has been verified beneath the detected LGHUB folder.
+                if (!gracefulCloseRequested)
+                {
+                    foreach (TargetProcess target in scan.Matches)
+                    {
+                        if (!String.Equals(target.Name, "lghub", StringComparison.OrdinalIgnoreCase)) continue;
+                        try
+                        {
+                            if (target.Process.MainWindowHandle != IntPtr.Zero)
+                                target.Process.CloseMainWindow();
+                        }
+                        catch (Exception ex)
+                        {
+                            Log("정상 종료 요청 실패 PID " + target.Id + ": " + ex.Message, "WARN");
+                        }
+                    }
+                    gracefulCloseRequested = true;
+                    gracefulWait.Start();
+                    Log("G HUB 정상 종료를 먼저 요청했습니다. 종료되지 않은 검증 프로세스는 후속 확인 후 정리합니다.");
+                }
+
+                if (gracefulWait.Elapsed >= TimeSpan.FromSeconds(GracefulCloseSeconds))
+                {
+                    foreach (TargetProcess target in scan.Matches)
+                    {
+                        try
+                        {
+                            if (!target.Process.HasExited)
+                            {
+                                Log("설치 경로 검증 완료된 G HUB 프로세스 종료: " + target.Name + " PID=" + target.Id, "WARN");
+                                target.Process.Kill();
+                                if (!target.Process.WaitForExit(2000) && !target.Process.HasExited)
+                                    Log("프로세스 종료 확인이 아직 끝나지 않았습니다. 다음 주기에 다시 확인합니다. PID=" + target.Id, "WARN");
+                            }
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // The process exited between the scan and the termination request.
+                        }
+                        catch (Exception ex)
+                        {
+                            Log("검증된 프로세스 종료 요청 실패 PID " + target.Id + ": " + ex.Message, "WARN");
+                        }
+                    }
+                }
+
+                // Access-denied / partially initialized process metadata is transient on some
+                // boot-time starts. Keep observing, but do not kill or accept unknown processes.
+                if (scan.Inaccessible.Count > 0 && inaccessibleLogThrottle.Elapsed >= TimeSpan.FromSeconds(5))
+                {
+                    Log("실행 경로 확인이 아직 안 된 G HUB 이름 프로세스 " + scan.Inaccessible.Count +
+                        "개가 있습니다. 안전을 위해 해당 프로세스는 건드리지 않고 재확인합니다.", "WARN");
+                    inaccessibleLogThrottle.Restart();
+                }
+            }
+            finally
+            {
+                DisposeScan(scan);
+            }
+
+            Thread.Sleep(350);
+        }
+
+        ProcessScan finalScan = ScanTargetProcesses(installDirectory);
+        try
+        {
+            string details = finalScan.Inaccessible.Count == 0
+                ? "경로 미확인 프로세스 없음"
+                : String.Join(Environment.NewLine, finalScan.Inaccessible.ToArray());
+            throw new TimeoutException("제한 시간 " + timeoutSeconds +
+                "초 안에 G HUB 관련 프로세스가 모두 종료되지 않았습니다. 남은 검증 프로세스=" +
+                finalScan.Matches.Count + ", 경로 미확인=" + finalScan.Inaccessible.Count + ". " + details);
+        }
+        finally
+        {
+            DisposeScan(finalScan);
+        }
+    }
+
+    private static void LaunchAndWaitForWarmup(string installDirectory, int stageNumber, int warmupSeconds)
+    {
+        string exe = Path.Combine(installDirectory, "lghub.exe");
+        if (!File.Exists(exe) || Directory.Exists(exe))
+            throw new FileNotFoundException("G HUB 실행 파일이 없습니다.", exe);
+        if (!IsUnderProgramFiles(installDirectory))
+            throw new System.Security.SecurityException("관리자 권한 실행은 Program Files 설치 경로만 허용합니다.");
+
+        Log(stageNumber + "차 실행: G HUB 초기 로딩 시작. " + warmupSeconds + "초 동안 대기합니다.");
+        Process started = Process.Start(new ProcessStartInfo
+        {
+            FileName = exe,
+            WorkingDirectory = installDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        });
+
+        if (started == null)
+            throw new InvalidOperationException("Windows가 1차 G HUB 실행 요청을 수락하지 않았습니다.");
+
+        try
+        {
+            int pid = started.Id;
+            Log(stageNumber + "차 실행 요청 접수: PID=" + pid);
+        }
+        finally
+        {
+            started.Dispose();
+        }
+
+        Stopwatch warmup = Stopwatch.StartNew();
+        while (warmup.Elapsed < TimeSpan.FromSeconds(warmupSeconds))
+            Thread.Sleep(250);
+
+        ProcessScan scan = ScanTargetProcesses(installDirectory);
+        try
+        {
+            EnsureNoInaccessibleTargets(scan);
+            int mainCount = CountTargets(scan.Matches, "lghub");
+            int agentCount = CountTargets(scan.Matches, "lghub_agent");
+            int updaterCount = CountTargets(scan.Matches, "lghub_updater");
+            Log(stageNumber + "차 로딩 대기 종료: G HUB=" + mainCount + ", Agent=" + agentCount +
+                ", Updater=" + updaterCount + ". 1차 단계에서는 Agent/Updater를 필수 조건으로 강제하지 않습니다.");
+            if (mainCount == 0)
+                throw new InvalidOperationException("1차 로딩 대기 후 G HUB 본체 프로세스가 확인되지 않았습니다.");
+        }
+        finally
+        {
+            DisposeScan(scan);
+        }
+    }
+
+    private static int CountTargets(List<TargetProcess> processes, string name)
+    {
+        int count = 0;
+        foreach (TargetProcess target in processes)
+            if (String.Equals(target.Name, name, StringComparison.OrdinalIgnoreCase)) count++;
+        return count;
+    }
+
+    private static void StartAndVerify(string installDirectory, int timeoutSeconds, int stableSeconds, string stageName)
+    {
+        string exe = Path.Combine(installDirectory, "lghub.exe");
+        if (!File.Exists(exe) || Directory.Exists(exe))
+            throw new FileNotFoundException("G HUB 실행 파일이 없습니다.", exe);
+        if (!IsUnderProgramFiles(installDirectory))
+            throw new System.Security.SecurityException("관리자 권한 실행은 Program Files 설치 경로만 허용합니다.");
+
+        Log(stageName + " - G HUB 실행 요청");
+        Process started = Process.Start(new ProcessStartInfo
+        {
+            FileName = exe,
+            WorkingDirectory = installDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        });
+
+        if (started == null)
+            throw new InvalidOperationException("Windows가 G HUB 실행 요청을 수락하지 않았습니다.");
+
+        try
+        {
+            int startedPid = started.Id;
+            long startedStartTicks;
+            try { startedStartTicks = started.StartTime.ToUniversalTime().Ticks; }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException("실행한 G HUB 프로세스의 시작 시각을 확인하지 못했습니다.", ex);
+            }
+
+            Log(stageName + " - 실행 요청 PID: " + startedPid + " (시작 시각 식별값 확보)");
+
+            Stopwatch total = Stopwatch.StartNew();
+            Stopwatch stable = new Stopwatch();
+            string stableIdentity = null;
+            Stopwatch inaccessibleLogThrottle = Stopwatch.StartNew();
+
+            while (total.Elapsed < TimeSpan.FromSeconds(timeoutSeconds))
+            {
+                ProcessScan scan = ScanTargetProcesses(installDirectory, startedPid, startedStartTicks);
+                bool ready = false;
+                try
+                {
+                    // Readiness polling is observational only: a transient access denial while
+                    // Windows/MapleStory/anti-cheat is starting must not immediately abort the
+                    // entire sequence. Shutdown paths remain strict and still require verified paths.
+                    if (scan.Inaccessible.Count > 0 && inaccessibleLogThrottle.Elapsed >= TimeSpan.FromSeconds(10))
+                    {
+                        Log(stageName + " - 일시적으로 조회할 수 없는 프로세스 " + scan.Inaccessible.Count +
+                            "개 감지. 종료 작업은 하지 않고 다음 확인 주기에 재검사합니다.", "WARN");
+                        inaccessibleLogThrottle.Restart();
+                    }
+
+                    if (scan.Inaccessible.Count > 0)
+                    {
+                        stableIdentity = null;
+                        stable.Reset();
+                    }
+
+                    TargetProcess main = scan.Inaccessible.Count == 0 ? FindFirst(scan.Matches, "lghub") : null;
+                    TargetProcess agent = scan.Inaccessible.Count == 0 ? FindFirst(scan.Matches, "lghub_agent") : null;
+
+                    if (main != null && agent != null)
+                    {
+                        string identity;
+                        try { identity = ProcessIdentity(main.Process) + ":" + ProcessIdentity(agent.Process); }
+                        catch (Exception identityError)
+                        {
+                            Log(stageName + " - 프로세스 시작 정보가 아직 준비되지 않아 재확인합니다: " + identityError.Message, "WARN");
+                            stableIdentity = null;
+                            stable.Reset();
+                            identity = null;
+                        }
+                        if (identity == null)
+                        {
+                            // Continue polling; process metadata can become readable shortly after launch.
+                        }
+                        else
+                        {
+
+                        if (!String.Equals(identity, stableIdentity, StringComparison.Ordinal))
+                        {
+                            stableIdentity = identity;
+                            stable.Reset();
+                            stable.Start();
+                            Log(stageName + " - G HUB/Agent 확인됨. 안정성 측정 시작 (PID " + identity + ")");
+                        }
+
+                            if (stable.Elapsed >= TimeSpan.FromSeconds(stableSeconds))
+                            {
+                                bool updater = FindFirst(scan.Matches, "lghub_updater") != null;
+                                Log(stageName + " 준비 확인: G HUB=실행, Agent=실행, Updater=" +
+                                    (updater ? "실행 중" : "미실행(필수 조건 아님)") +
+                                    ". 단, Lua 매크로 로드/작동 자체는 별도 검증이 필요합니다.");
+                                ready = true;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        stableIdentity = null;
+                        stable.Reset();
+                    }
+                }
+                finally
+                {
+                    DisposeScan(scan);
+                }
+
+                if (ready) return;
+                Thread.Sleep(500);
+            }
+
+            throw new TimeoutException(stageName + ": 제한 시간 " + timeoutSeconds +
+                "초 안에 G HUB 본체와 Agent가 " + stableSeconds +
+                "초 이상 안정적으로 유지되는 상태를 확인하지 못했습니다. 마지막으로 확인된 상태는 로그를 확인해 주세요.");
+        }
+        finally
+        {
+            started.Dispose();
+        }
+    }
+
+
+    // Process readiness is not proof that a user profile or Lua macro is loaded.
+    // Ask the user to perform a real, harmless test and record only their confirmation.
+    private static void ConfirmMacroFunctionality()
+    {
+        string prompt =
+            "G HUB 3단계 실행과 본체/Agent 안정성 확인이 완료되었습니다.\r\n\r\n" +
+            "이제 실제 매크로 작동을 확인해 주세요.\r\n" +
+            "1. G HUB에서 사용할 프로필이 선택되어 있는지 확인합니다.\r\n" +
+            "2. 평소 사용하는 매크로 버튼을 한 번 눌러 예상 동작을 확인합니다.\r\n\r\n" +
+            "[예] 매크로가 정상 작동함\r\n" +
+            "[아니요] 매크로가 작동하지 않음\r\n" +
+            "[취소] 지금은 테스트하지 않음\r\n\r\n" +
+            "주의: 이 확인은 사용자의 테스트 결과를 기록하는 것이며, 런처가 Lua 내부 상태나 입력을 자동 판독하는 기능은 아닙니다.";
+
+        try
+        {
+            DialogResult result = MessageBox.Show(prompt, AppTitle + " - 매크로 확인",
+                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (result == DialogResult.Yes)
+            {
+                Log("사용자 확인: 실제 매크로 버튼 테스트 정상 작동");
+                MessageBox.Show("사용자 테스트 결과를 정상으로 기록했습니다.\r\nG HUB는 계속 실행 상태로 유지됩니다.",
+                    AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            else if (result == DialogResult.No)
+            {
+                Log("사용자 확인: 실제 매크로 버튼 테스트 실패");
+                MessageBox.Show(
+                    "매크로 작동 실패로 기록했습니다.\r\n\r\n" +
+                    "확인할 항목:\r\n" +
+                    "- G HUB에서 올바른 프로필이 활성화되어 있는지\r\n" +
+                    "- 매크로가 해당 프로필/버튼에 할당되어 있는지\r\n" +
+                    "- Lua 스크립트 오류가 G HUB에 표시되는지\r\n" +
+                    "- 장치가 G HUB에서 정상 인식되는지\r\n\r\n" +
+                    "상세 기록: " + LogFile,
+                    AppTitle + " - 매크로 확인", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                Log("사용자 확인: 실제 매크로 테스트 보류/건너뜀");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("매크로 확인 대화상자 표시 실패: " + ex.Message, "WARN");
+        }
+    }
+
+    private static void RecordFinalProcessSnapshot(string installDirectory)
+    {
+        ProcessScan scan = null;
+        try
+        {
+            scan = ScanTargetProcesses(installDirectory);
+            EnsureNoInaccessibleTargets(scan);
+            Log("최종 프로세스 스냅샷 시작: 대상 " + scan.Matches.Count + "개");
+            foreach (TargetProcess target in scan.Matches)
+            {
+                string started;
+                try { started = target.Process.StartTime.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture); }
+                catch { started = "조회 불가"; }
+                Log("최종 프로세스: " + target.Name + " PID=" + target.Id + " 시작=" + started + " 경로=" + target.Path);
+            }
+            Log("최종 프로세스 스냅샷 종료");
+        }
+        catch (Exception ex)
+        {
+            // Diagnostics are best-effort and must not shut down a healthy final G HUB session.
+            Log("최종 프로세스 스냅샷을 완전히 기록하지 못했습니다: " + ex.Message, "WARN");
+        }
+        finally
+        {
+            DisposeScan(scan);
+        }
+    }
+
+    private static string ProcessIdentity(Process process)
+    {
+        try { return process.Id.ToString(CultureInfo.InvariantCulture) + "@" + process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture); }
+        catch (Exception ex) { throw new InvalidOperationException("프로세스 시작 시각 확인 실패", ex); }
+    }
+
+    private static TargetProcess FindFirst(List<TargetProcess> processes, string name)
+    {
+        foreach (TargetProcess target in processes)
+            if (String.Equals(target.Name, name, StringComparison.OrdinalIgnoreCase))
+                return target;
+        return null;
+    }
+
+    private static void DisposeProcesses(List<TargetProcess> processes)
+    {
+        foreach (TargetProcess target in processes)
+        {
+            try { target.Process.Dispose(); }
+            catch { }
+        }
+    }
+}

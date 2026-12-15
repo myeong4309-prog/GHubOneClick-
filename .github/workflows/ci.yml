@@ -20,26 +20,48 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Run source contract tests
+      - name: Run source and packaging contract tests
         shell: pwsh
         run: python -m unittest discover -s tests -v
 
-      - name: Build Windows executable
+      - name: Build executable and single-folder release ZIP
         shell: cmd
+        env:
+          CI: 'true'
         run: call "G HUB 실행기 빌드.bat"
 
-      - name: Verify executable
+      - name: Verify release ZIP layout and executable
         shell: pwsh
         run: |
-          $exe = Join-Path $PWD '원클릭/GHubOneClick.exe'
-          if (!(Test-Path $exe)) { throw "Build output missing: $exe" }
-          if ((Get-Item $exe).Length -lt 10000) { throw "Build output is unexpectedly small." }
-          Get-Item $exe | Format-List FullName,Length,LastWriteTime
+          $zip = Join-Path $PWD 'dist/G HUB 원클릭 실행기.zip'
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) { throw "Release ZIP missing: $zip" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+            $prefix = 'G HUB 원클릭 실행기/'
+            if ($entries.Count -eq 0) { throw 'Release ZIP is empty.' }
+            if ($entries | Where-Object { !$_.StartsWith($prefix, [StringComparison]::Ordinal) }) {
+              throw 'ZIP contains files outside the single top-level folder.'
+            }
+            if ($entries -notcontains ($prefix + 'G HUB 원클릭 실행기.exe')) {
+              throw 'Top-level one-click EXE is missing.'
+            }
+            if ($entries -notcontains ($prefix + '내부파일/사용방법.txt')) {
+              throw 'Internal usage guide is missing.'
+            }
+            if (!($entries | Where-Object { $_ -like ($prefix + '내부파일/_개발자료/인수인계/*') })) {
+              throw 'Internal handoff materials are missing.'
+            }
+            Write-Host "Verified $($entries.Count) ZIP entries."
+          }
+          finally { $archive.Dispose() }
+          Get-Item -LiteralPath $zip | Format-List FullName,Length,LastWriteTime
 
-      - name: Upload executable
+      - name: Upload user release package
         uses: actions/upload-artifact@v4
         with:
-          name: GHubOneClick-windows
-          path: 원클릭/GHubOneClick.exe
+          name: GHubOneClick-release-package
+          path: dist/G HUB 원클릭 실행기.zip
           if-no-files-found: error
           retention-days: 14

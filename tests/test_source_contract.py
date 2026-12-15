@@ -59,7 +59,7 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn('ProcessIdentity(updater.Process)', body)
 
     def test_third_stage_does_not_shutdown_ghub_after_success(self):
-        start = self.code.index('StartAndVerify(installDirectory, FinalLaunchReadyTimeoutSeconds')
+        start = self.code.index('StartAndVerify(installDirectory, FinalLaunchReadyTimeoutSeconds,')
         end = self.code.index('ConfirmMacroFunctionality();', start)
         success_path = self.code[start:end]
         self.assertNotIn('StopGHubProcesses(', success_path)

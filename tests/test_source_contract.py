@@ -132,6 +132,14 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("5L * 1024L * 1024L", self.code)
         self.assertIn("catch\n        {\n            // Do not crash the launcher because the log destination is unavailable.", self.code)
 
+    def test_logs_are_stored_inside_release_folder_and_launcher_releases_mutex(self):
+        self.assertIn('Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "내부파일", "로그")', self.code)
+        self.assertNotIn("SpecialFolder.LocalApplicationData", self.code)
+        self.assertIn("원클릭 실행기 종료 단계 진입", self.code)
+        self.assertIn("mutex.ReleaseMutex()", self.code)
+        self.assertIn("mutex.Dispose()", self.code)
+        self.assertIn("Mutex 핸들 Dispose 완료", self.code)
+
     def test_build_uses_only_canonical_source_not_recursive_search(self):
         self.assertIn("내부파일\\GHubOneClick.cs", self.build)
         self.assertIn("내부파일\\app.manifest", self.build)

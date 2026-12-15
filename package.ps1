@@ -11,9 +11,11 @@ $dist = Join-Path $root 'dist'
 $folderName = 'G HUB 원클릭 실행기'
 $packageRoot = Join-Path $dist $folderName
 $zipPath = Join-Path $dist ($folderName + '.zip')
+$zipTemp = Join-Path $root ($folderName + '.zip')
 
 if (Test-Path -LiteralPath $packageRoot) { Remove-Item -LiteralPath $packageRoot -Recurse -Force }
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+if (Test-Path -LiteralPath $zipTemp) { Remove-Item -LiteralPath $zipTemp -Force }
 New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
 
 $internal = Join-Path $packageRoot '내부파일'
@@ -51,10 +53,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $packageRoot ($folderName + '.exe'))
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($dist, $zipPath)
-# Rebuild the archive from only the single deliverable folder; never include dist's own ZIP.
-if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-[System.IO.Compression.ZipFile]::CreateFromDirectory($packageRoot, $zipPath)
+# Archive the clean dist parent so the ZIP contains exactly one top-level folder.
+# Write the temporary archive outside dist to avoid including the archive in itself.
+[System.IO.Compression.ZipFile]::CreateFromDirectory($dist, $zipTemp)
+Move-Item -LiteralPath $zipTemp -Destination $zipPath -Force
 
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
 try {

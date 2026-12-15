@@ -38,7 +38,7 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
           try {
-            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\\', '/') })
             $prefix = 'G HUB 원클릭 실행기/'
             if ($entries.Count -eq 0) { throw 'Release ZIP is empty.' }
             if ($entries | Where-Object { !$_.StartsWith($prefix, [StringComparison]::Ordinal) }) {

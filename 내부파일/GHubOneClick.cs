@@ -87,7 +87,7 @@ internal static class Program
                 Log("2차 구성 요소 확인 완료. 다음 단계 전 G HUB 전체 종료를 시작합니다.");
                 StopGHubProcesses(installDirectory, ShutdownTimeoutSeconds);
 
-                StartAndVerify(installDirectory, FinalLaunchReadySeconds, StableReadySeconds, "3차 최종 실행", true);
+                StartAndVerify(installDirectory, FinalLaunchReadyTimeoutSeconds, StableReadySeconds, "3차 최종 실행", true);
                 Log("성공: 3차 최종 실행에서 G HUB 본체, Agent, Updater가 모두 안정적으로 확인되었습니다. 3차 이후 종료 작업은 수행하지 않으며 G HUB를 실행 상태로 유지합니다.");
                 RecordFinalProcessSnapshot(installDirectory);
                 ConfirmMacroFunctionality();

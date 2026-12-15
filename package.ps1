@@ -23,7 +23,8 @@ $sourceDir = Join-Path $dev '소스코드'
 $handoffDir = Join-Path $dev '인수인계'
 $reviewDir = Join-Path $dev '검토기록'
 $testDir = Join-Path $dev '테스트'
-New-Item -ItemType Directory -Path $sourceDir,$handoffDir,$reviewDir,$testDir -Force | Out-Null
+New-Item -ItemType Directory -Path $sourceDir,$handoffDir,$reviewDir,$testDir,(Join-Path $internal '로그') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $internal '로그\로그 안내.txt') -Value '실행 로그는 이 폴더에 날짜별로 저장됩니다. 로그는 진단을 위해 보존됩니다.' -Encoding UTF8
 
 Copy-Item -LiteralPath $exe -Destination (Join-Path $packageRoot ($folderName + '.exe'))
 Copy-Item -LiteralPath (Join-Path $root '내부파일\README_사용방법.txt') -Destination (Join-Path $internal '사용방법.txt')

@@ -59,7 +59,7 @@ Move-Item -LiteralPath $zipTemp -Destination $zipPath -Force
 
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
-    $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\\', '/') })
+    $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace([char]92, [char]47) })
     $expectedPrefix = $folderName + '/'
     if ($entries.Count -eq 0) { throw '배포 ZIP이 비어 있습니다.' }
     foreach ($entry in $entries) {

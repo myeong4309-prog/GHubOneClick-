@@ -83,12 +83,12 @@ internal static class Program
                 LaunchAndWaitForWarmup(installDirectory, 1, FirstLaunchWarmupSeconds);
                 StopGHubProcesses(installDirectory, ShutdownTimeoutSeconds);
 
-                StartAndVerify(installDirectory, ComponentReadyTimeoutSeconds, StableReadySeconds, "2차 구성 요소 확인");
+                StartAndVerify(installDirectory, ComponentReadyTimeoutSeconds, StableReadySeconds, "2차 구성 요소 확인", true);
                 Log("2차 구성 요소 확인 완료. 다음 단계 전 G HUB 전체 종료를 시작합니다.");
                 StopGHubProcesses(installDirectory, ShutdownTimeoutSeconds);
 
-                StartAndVerify(installDirectory, FinalLaunchReadyTimeoutSeconds, StableReadySeconds, "3차 최종 실행");
-                Log("성공: 3차 최종 실행에서 G HUB 본체와 Agent가 안정적으로 확인되었습니다. 최종 G HUB는 종료하지 않고 유지합니다.");
+                StartAndVerify(installDirectory, FinalLaunchReadySeconds, StableReadySeconds, "3차 최종 실행", true);
+                Log("성공: 3차 최종 실행에서 G HUB 본체, Agent, Updater가 모두 안정적으로 확인되었습니다. 3차 이후 종료 작업은 수행하지 않으며 G HUB를 실행 상태로 유지합니다.");
                 RecordFinalProcessSnapshot(installDirectory);
                 ConfirmMacroFunctionality();
                 return 0;
@@ -606,7 +606,7 @@ internal static class Program
         return count;
     }
 
-    private static void StartAndVerify(string installDirectory, int timeoutSeconds, int stableSeconds, string stageName)
+    private static void StartAndVerify(string installDirectory, int timeoutSeconds, int stableSeconds, string stageName, bool requireUpdater)
     {
         string exe = Path.Combine(installDirectory, "lghub.exe");
         if (!File.Exists(exe) || Directory.Exists(exe))
@@ -667,11 +667,13 @@ internal static class Program
 
                     TargetProcess main = scan.Inaccessible.Count == 0 ? FindFirst(scan.Matches, "lghub") : null;
                     TargetProcess agent = scan.Inaccessible.Count == 0 ? FindFirst(scan.Matches, "lghub_agent") : null;
+                    TargetProcess updater = scan.Inaccessible.Count == 0 ? FindFirst(scan.Matches, "lghub_updater") : null;
 
-                    if (main != null && agent != null)
+                    if (main != null && agent != null && (!requireUpdater || updater != null))
                     {
                         string identity;
-                        try { identity = ProcessIdentity(main.Process) + ":" + ProcessIdentity(agent.Process); }
+                        try { identity = ProcessIdentity(main.Process) + ":" + ProcessIdentity(agent.Process) +
+                            (requireUpdater ? ":" + ProcessIdentity(updater.Process) : String.Empty); }
                         catch (Exception identityError)
                         {
                             Log(stageName + " - 프로세스 시작 정보가 아직 준비되지 않아 재확인합니다: " + identityError.Message, "WARN");
@@ -691,14 +693,14 @@ internal static class Program
                             stableIdentity = identity;
                             stable.Reset();
                             stable.Start();
-                            Log(stageName + " - G HUB/Agent 확인됨. 안정성 측정 시작 (PID " + identity + ")");
+                            Log(stageName + " - G HUB/Agent" + (requireUpdater ? "/Updater" : String.Empty) + " 확인됨. 안정성 측정 시작 (PID " + identity + ")");
                         }
 
                             if (stable.Elapsed >= TimeSpan.FromSeconds(stableSeconds))
                             {
-                                bool updater = FindFirst(scan.Matches, "lghub_updater") != null;
                                 Log(stageName + " 준비 확인: G HUB=실행, Agent=실행, Updater=" +
-                                    (updater ? "실행 중" : "미실행(필수 조건 아님)") +
+                                    (updater != null ? "실행" : "미실행") +
+                                    (requireUpdater ? " (세 구성 요소 모두 필수 조건 충족)" : " (Updater 선택 조건)") +
                                     ". 단, Lua 매크로 로드/작동 자체는 별도 검증이 필요합니다.");
                                 ready = true;
                             }
@@ -720,7 +722,8 @@ internal static class Program
             }
 
             throw new TimeoutException(stageName + ": 제한 시간 " + timeoutSeconds +
-                "초 안에 G HUB 본체와 Agent가 " + stableSeconds +
+                "초 안에 G HUB 본체, Agent" + (requireUpdater ? ", Updater" : String.Empty) +
+                "가 모두 " + stableSeconds +
                 "초 이상 안정적으로 유지되는 상태를 확인하지 못했습니다. 마지막으로 확인된 상태는 로그를 확인해 주세요.");
         }
         finally

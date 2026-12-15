@@ -32,7 +32,7 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("ScanTargetProcesses(installDirectory)", body)
         self.assertIn("target.Process.Kill()", body)
         self.assertIn("scan.Inaccessible.Count", body)
-        self.assertIn("설치 경로 검증 완료된 G HUB 프로세스 종료", body)
+        self.assertIn("설치 경로 검증 완료 프로세스 종료", body)
         self.assertIn("재확인합니다", body)
 
     def test_unknown_process_paths_are_never_accepted_as_ready(self):
@@ -70,7 +70,7 @@ class SourceContractTests(unittest.TestCase):
     def test_first_stage_requires_only_main_process(self):
         body = self.section("private static void LaunchAndWaitForFirstStage", "private static int CountTargets")
         self.assertIn('CountTargets(scan.Matches, "lghub")', body)
-        self.assertIn("if (mainCount == 0)", body)
+        self.assertIn('if (CountTargets(scan.Matches, "lghub") == 0)', body)
         self.assertNotIn("if (agentCount == 0)", body)
         self.assertNotIn("if (updaterCount == 0)", body)
 

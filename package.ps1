@@ -13,8 +13,7 @@ $packageRoot = Join-Path $dist $folderName
 $zipPath = Join-Path $dist ($folderName + '.zip')
 $zipTemp = Join-Path $root ($folderName + '.zip')
 
-if (Test-Path -LiteralPath $packageRoot) { Remove-Item -LiteralPath $packageRoot -Recurse -Force }
-if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
 if (Test-Path -LiteralPath $zipTemp) { Remove-Item -LiteralPath $zipTemp -Force }
 New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
 

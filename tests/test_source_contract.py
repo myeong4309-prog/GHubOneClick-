@@ -27,7 +27,7 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn('"MapleStory.exe"', self.code)
 
     def test_process_shutdown_requires_verified_install_path_and_rechecks(self):
-        body = self.section("private static void StopGHubProcesses", "private static void LaunchAndWaitForWarmup")
+        body = self.section("private static void StopGHubProcesses", "private static void LaunchAndWaitForFirstStage")
         self.assertIn("while (total.Elapsed < TimeSpan.FromSeconds(timeoutSeconds))", body)
         self.assertIn("ScanTargetProcesses(installDirectory)", body)
         self.assertIn("target.Process.Kill()", body)
@@ -68,11 +68,29 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("시간 초과 직전 최종 상태", body)
 
     def test_first_stage_requires_only_main_process(self):
-        body = self.section("private static void LaunchAndWaitForWarmup", "private static int CountTargets")
+        body = self.section("private static void LaunchAndWaitForFirstStage", "private static int CountTargets")
         self.assertIn('CountTargets(scan.Matches, "lghub")', body)
         self.assertIn("if (mainCount == 0)", body)
         self.assertNotIn("if (agentCount == 0)", body)
         self.assertNotIn("if (updaterCount == 0)", body)
+
+    def test_first_stage_detects_main_immediately_then_waits_ten_seconds(self):
+        body = self.section("private static void LaunchAndWaitForFirstStage", "private static int CountTargets")
+        self.assertIn("while (detection.Elapsed < TimeSpan.FromSeconds(detectionTimeoutSeconds))", body)
+        self.assertIn("Thread.Sleep(250)", body)
+        self.assertIn("postDetectionSeconds", body)
+        self.assertIn("메인 감지 후", body)
+
+    def test_shutdown_order_is_updater_agent_main_and_respawn_is_observed(self):
+        body = self.section("private static void StopGHubProcesses", "private static void LaunchAndWaitForFirstStage")
+        self.assertIn('{ "lghub_updater", "lghub_agent", "lghub" }', body)
+        self.assertIn("ShutdownRespawnQuietSeconds", body)
+        self.assertIn("quiet.Elapsed", body)
+
+    def test_failure_diagnosis_and_stage_timing_are_present(self):
+        self.assertIn("DiagnoseFailure(ex)", self.code)
+        self.assertIn("DiagnoseReadinessFailure(lastState, requireUpdater)", self.code)
+        self.assertIn("소요=", self.code)
 
     def test_third_stage_does_not_shutdown_ghub_after_success(self):
         start = self.code.index('StartAndVerify(installDirectory, FinalLaunchReadyTimeoutSeconds,')
@@ -88,7 +106,8 @@ class SourceContractTests(unittest.TestCase):
 
     def test_boot_race_mitigation_is_configured(self):
         self.assertIn("StartupSettleSeconds = 15", self.code)
-        self.assertIn("FirstLaunchWarmupSeconds = 25", self.code)
+        self.assertIn("uptimeMs < 120000U ? 30 : (uptimeMs < 600000U ? 20 : StartupSettleSeconds)", self.code)
+        self.assertIn("FirstStagePostDetectionSeconds = 10", self.code)
         self.assertIn("ComponentReadyTimeoutSeconds = 180", self.code)
         self.assertIn("FinalLaunchReadyTimeoutSeconds = 240", self.code)
         self.assertIn("StableReadySeconds = 8", self.code)
